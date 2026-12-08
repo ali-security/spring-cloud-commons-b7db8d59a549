@@ -1,0 +1,112 @@
+# Sealed-libraries build: upstream spring-cloud-commons 3.1.x has no GitHub Actions
+# CI (only .circleci/config.yml). This workflow translates the CircleCI "Running build"
+# job (./mvnw clean install --batch-mode -Dmaven.test.redirectTestOutputToFile=true) onto
+# JDK 8 (.sdkmanrc: java=8.0.292.hs-adpt; reference jar Build-Jdk-Spec 1.8), scoped to
+# spring-cloud-context and its integration-test modules. jacoco/sonar/codecov and
+# checkstyle gates are left out (coverage / style gates, not tests).
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      _JAVA_OPTIONS: "-Xms1024m -Xmx2048m"
+      TERM: dumb
+      MODULES: spring-cloud-context,spring-cloud-context-integration-tests,spring-cloud-context-webflux-integration-tests
+      MVN_FLAGS: >-
+        -B -e -V -nsu
+        -Dmaven.test.redirectTestOutputToFile=true
+        -Dorg.slf4j.simpleLogger.log.org.apache.maven.cli.transfer.Slf4jMavenTransferListener=warn
+        -Ddisable.checks=true -Dcheckstyle.skip=true
+        -Dmaven.javadoc.skip=true -Dgpg.skip=true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Drop spring profile from .mvn/maven.config
+        # maven.config activates -P spring (repo.spring.io repositories, which now require auth);
+        # every release dependency resolves from Maven Central.
+        run: ": > .mvn/maven.config"
+
+      - name: Build (no tests)
+        run: ./mvnw $MVN_FLAGS clean install -DskipTests -pl "$MODULES" -am
+
+      - name: Test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./mvnw $MVN_FLAGS test -pl "$MODULES" -am -Dtest='${{ inputs.test-filter }}' -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            ./mvnw $MVN_FLAGS test -pl "$MODULES" -am
+          fi
+
+      - name: Collect artifact
+        run: |
+          mkdir -p seal-out
+          cp spring-cloud-context/target/spring-cloud-context-3.1.1.jar seal-out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spring-cloud-context-jar
+          path: seal-out/spring-cloud-context-3.1.1.jar
+          if-no-files-found: error
+
+      - name: Test summary and skip report
+        if: always()
+        shell: python3 {0}
+        run: |
+          import glob, os, re
+          import xml.etree.ElementTree as ET
+          totals = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+          per_module = {}
+          skipped = []
+          for f in sorted(glob.glob("*/target/surefire-reports/TEST-*.xml")):
+              mod = f.split("/")[0]
+              root = ET.parse(f).getroot()
+              for k in totals:
+                  n = int(root.get(k, "0"))
+                  totals[k] += n
+                  per_module.setdefault(mod, dict.fromkeys(totals, 0))[k] += n
+              for tc in root.iter("testcase"):
+                  sk = tc.find("skipped")
+                  if sk is not None:
+                      skipped.append((mod, tc.get("classname"), tc.get("name"), sk.get("message") or ""))
+
+          def source_reason(mod, cls, name):
+              path = os.path.join(mod, "src/test/java", cls.replace(".", "/") + ".java")
+              if not os.path.exists(path):
+                  return ""
+              lines = open(path, encoding="utf-8").read().splitlines()
+              base = re.sub(r"\(.*$", "", name or "")
+              for i, line in enumerate(lines):
+                  if re.search(r"void\s+" + re.escape(base) + r"\s*\(", line):
+                      ann = []
+                      j = i - 1
+                      while j >= 0 and (lines[j].strip().startswith("@") or lines[j].strip().startswith("//")):
+                          ann.insert(0, lines[j].strip())
+                          j -= 1
+                      return " ".join(a for a in ann if "Disabled" in a or "Ignore" in a or a.startswith("//"))
+              return ""
+
+          print("==== Surefire results per module ====")
+          for mod, c in per_module.items():
+              print(f"{mod}: Tests run: {c['tests']}, Failures: {c['failures']}, Errors: {c['errors']}, Skipped: {c['skipped']}")
+          passed = totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"]
+          print(f"TOTAL: Tests run: {totals['tests']}, Passed: {passed}, Failures: {totals['failures']}, Errors: {totals['errors']}, Skipped: {totals['skipped']}")
+          print("==== Skipped tests (reason from surefire message / upstream source annotation) ====")
+          for mod, cls, name, msg in skipped:
+              reason = source_reason(mod, cls, name) or msg or "(no reason given)"
+              print(f"SKIPPED {cls}#{name}: {reason}")
